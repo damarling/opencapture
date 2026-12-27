@@ -1,5 +1,7 @@
 name: Build APK
 on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,7 +20,23 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo ndk -t arm64-v8a -t x86_64 -P 29 -o ../app/src/main/jniLibs build --release
       - run: gradle assembleDebug
+      - name: Rename APK
+        run: |
+          VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          cp app/build/outputs/apk/debug/app-debug.apk "OpenCapture-v$VERSION.apk"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenCapture-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: OpenCapture-v${{ env.VERSION }}
+          path: OpenCapture-v${{ env.VERSION }}.apk
+      - name: Publish release for a new version
+        if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION is already released. Raise versionName to publish again."
+          else
+            gh release create "v$VERSION" "OpenCapture-v$VERSION.apk" \
+              --target "$GITHUB_SHA" --title "OpenCapture v$VERSION" --generate-notes
+          fi
