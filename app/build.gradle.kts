@@ -6,11 +6,11 @@ android {
     namespace = "org.opencapture.recorder"
     compileSdk = 35
     defaultConfig {
-        applicationId = "org.opencapture.recorder"
+        applicationId = "io.github.damarling.opencapture"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

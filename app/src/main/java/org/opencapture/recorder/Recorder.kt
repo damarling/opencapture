@@ -19,7 +19,8 @@ import android.widget.*
 
 object Native {
     init { System.loadLibrary("recorder") }
-    external fun start(fd: Int, width: Int, height: Int, bitrate: Int, sound: Boolean): Surface?
+    external fun start(fd: Int, width: Int, height: Int, bitrate: Int, sound: Boolean, fps: Int): Surface?
+    external fun pause(paused: Boolean, timeUs: Long)
     external fun audio(data: ByteArray, timeUs: Long)
     external fun stop(): Boolean
 }
@@ -29,6 +30,8 @@ val SIZES = listOf("360p" to 360, "480p" to 480, "720p" to 720, "1080p" to 1080,
 val BITRATES = listOf("Low" to 0.07, "Medium" to 0.13, "High" to 0.22)
 
 val ORIENTATIONS = listOf("Auto", "Portrait", "Landscape")
+
+val FRAME_RATES = listOf(15, 24, 30, 60)
 
 class MainActivity : Activity() {
     private val projections by lazy { getSystemService(MediaProjectionManager::class.java) }
@@ -108,9 +111,17 @@ class MainActivity : Activity() {
             addView(option("Audio", "audio", AUDIO, 0))
             addView(option("Resolution", "size", SIZES.map { it.first }, 2))
             addView(option("Bitrate", "quality", BITRATES.map { it.first }, 1))
+            addView(option("Frame rate", "fps", FRAME_RATES.map { "$it fps" }, 2))
             addView(option("Orientation", "orientation", ORIENTATIONS, 0))
             addView(folderButton)
             addView(start)
+            addView(Button(context).apply {
+                text = "Pause / resume"
+                setOnClickListener {
+                    if (RecordService.running)
+                        startService(Intent(context, RecordService::class.java).setAction("pause"))
+                }
+            })
             addView(stop)
         })
         // Opened from the Quick Settings tile: go straight to the capture prompt.
@@ -128,6 +139,7 @@ class MainActivity : Activity() {
         if (request == 1 && result == RESULT_OK && data != null) {
             startForegroundService(Intent(this, RecordService::class.java)
                 .putExtra("code", result).putExtra("data", data)
+                .putExtra("fps", FRAME_RATES[prefs.getInt("fps", 2)])
                 .putExtra("orientation", prefs.getInt("orientation", 0))
                 .putExtra("audio", prefs.getInt("audio", 0))
                 .putExtra("folder", prefs.getString("folder", null))
@@ -148,6 +160,18 @@ class RecordService : Service() {
     private var customFolder = false
 
     @Volatile private var capturing = false
+    @Volatile private var paused = false
+    private var recorded = 0L // milliseconds recorded before the current stretch
+    private var since = 0L
+    private var micInUse = false
+
+    private fun togglePause() {
+        val now = SystemClock.elapsedRealtime()
+        paused = !paused
+        if (paused) recorded += now - since else since = now
+        Native.pause(paused, System.nanoTime() / 1000)
+        notifyRecording(micInUse)
+    }
     private var audioThread: Thread? = null
     private val records = mutableListOf<AudioRecord>()
 
@@ -180,8 +204,10 @@ class RecordService : Service() {
                 val out = java.nio.ByteBuffer.allocate(n * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until n)
                     out.putShort(buffers.sumOf { it[i].toInt() }.coerceIn(-32768, 32767).toShort())
-                Native.audio(out.array(), start + samples * 1_000_000L / 48000)
-                samples += n
+                if (!paused) { // keep reading, but drop what was heard during a pause
+                    Native.audio(out.array(), start + samples * 1_000_000L / 48000)
+                    samples += n
+                }
             }
         }.also { it.start() }
     }
@@ -191,9 +217,15 @@ class RecordService : Service() {
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
         if (intent?.action == "stop" || intent == null) { stopSelf(); return START_NOT_STICKY }
+        if (intent.action == "pause") {
+            if (running) togglePause()
+            return START_NOT_STICKY
+        }
         if (projection != null) return START_NOT_STICKY
         val mode = intent.getIntExtra("audio", 0)
-        notifyRecording(mode == 1 || mode == 3) // must happen before getMediaProjection
+        micInUse = mode == 1 || mode == 3
+        since = SystemClock.elapsedRealtime()
+        notifyRecording(micInUse) // must happen before getMediaProjection
         try {
             val data: Intent = intent.getParcelableExtra("data")!!
             val p = getSystemService(MediaProjectionManager::class.java)
@@ -215,6 +247,7 @@ class RecordService : Service() {
             val orientation = intent.getIntExtra("orientation", 0)
             if ((orientation == 1 && w > h) || (orientation == 2 && h > w)) w = h.also { h = w }
 
+            val fps = intent.getIntExtra("fps", 30)
             val name = "rec_${System.currentTimeMillis()}.mp4"
             val folder = intent.getStringExtra("folder")
             customFolder = folder != null
@@ -234,7 +267,7 @@ class RecordService : Service() {
             }
             file = contentResolver.openFileDescriptor(uri!!, "rw")!!
             surface = Native.start(file!!.fd, w, h,
-                (w * h * 30 * intent.getDoubleExtra("bpp", 0.13)).toInt(), mode != 0)!!
+                (w * h * fps * intent.getDoubleExtra("bpp", 0.13)).toInt(), mode != 0, fps)!!
             display = p.createVirtualDisplay("OpenCapture", w, h, m.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
             startAudio(mode, p)
@@ -252,10 +285,21 @@ class RecordService : Service() {
             NotificationChannel("rec", "Recording", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 0,
             Intent(this, RecordService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
+        // A custom view keeps Stop visible without expanding the notification.
+        val view = RemoteViews(packageName, R.layout.notification)
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = recorded + if (paused) 0L else now - since
+        view.setChronometer(R.id.time, now - elapsed, null, !paused)
+        view.setTextViewText(R.id.title, if (paused) "Paused" else "Recording")
+        view.setTextViewText(R.id.pause, if (paused) "RESUME" else "PAUSE")
+        view.setOnClickPendingIntent(R.id.pause, PendingIntent.getService(this, 1,
+            Intent(this, RecordService::class.java).setAction("pause"), PendingIntent.FLAG_IMMUTABLE))
+        view.setOnClickPendingIntent(R.id.stop, stop)
         val note = Notification.Builder(this, "rec")
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("Recording screen")
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(view)
+            .setOngoing(true)
             .build()
         startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
             if (mic && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)

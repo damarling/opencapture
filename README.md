@@ -20,8 +20,10 @@ Some apps block internal audio capture.
 
 Videos are saved to Movies/OpenCapture, or to a folder you choose.
 
+Orientation can be auto, portrait or landscape. A Quick Settings tile starts and stops recording.
+
 ## Not yet included
-Pause/resume, rotation during recording.
+rotation during recording.
 
 ## License
 MIT

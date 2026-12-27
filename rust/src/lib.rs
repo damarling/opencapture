@@ -21,6 +21,8 @@ extern "C" {
     fn AMediaFormat_setString(f: Ptr, k: *const c_char, v: *const c_char);
     fn AMediaFormat_setInt32(f: Ptr, k: *const c_char, v: i32);
     fn AMediaFormat_setInt64(f: Ptr, k: *const c_char, v: i64);
+    fn AMediaFormat_setFloat(f: Ptr, k: *const c_char, v: f32);
+    fn AMediaCodec_setParameters(c: Ptr, f: Ptr) -> i32;
     fn AMediaCodec_createEncoderByType(mime: *const c_char) -> Ptr;
     fn AMediaCodec_configure(c: Ptr, f: Ptr, surface: Ptr, crypto: Ptr, flags: u32) -> i32;
     fn AMediaCodec_createInputSurface(c: Ptr, window: *mut Ptr) -> i32;
@@ -55,6 +57,25 @@ const FORMAT_CHANGED: isize = -2;
 
 type Pcm = (Vec<u8>, i64); // 16-bit mono 48 kHz samples, timestamp in µs
 
+/// (start, end) of each pause in µs on the monotonic clock; end is MAX while paused.
+type Pauses = Arc<Mutex<Vec<(i64, i64)>>>;
+
+/// Maps a capture time to a video time with the pauses cut out.
+fn without_pauses(time: i64, pauses: &[(i64, i64)]) -> i64 {
+    let removed: i64 = pauses.iter()
+        .map(|&(start, end)| (time.min(end) - start).max(0))
+        .sum();
+    time - removed
+}
+
+/// Stops or resumes frames entering the encoder, so no encoded frame is ever thrown away.
+unsafe fn suspend(codec: Ptr, on: bool) {
+    let f = AMediaFormat_new();
+    AMediaFormat_setInt32(f, c"drop-input-frames".as_ptr(), on as i32);
+    AMediaCodec_setParameters(codec, f);
+    AMediaFormat_delete(f);
+}
+
 /// Owns the native handles; Drop frees them on every exit path.
 struct Encoder { video: Ptr, audio: Ptr, window: Ptr, muxer: Ptr }
 // SAFETY: after setup, the handles are used by one thread only.
@@ -75,7 +96,7 @@ impl Drop for Encoder {
     }
 }
 
-unsafe fn codec(mime: &CStr, ints: &[(&CStr, i32)]) -> Option<Ptr> {
+unsafe fn codec(mime: &CStr, ints: &[(&CStr, i32)], max_fps: Option<i32>) -> Option<Ptr> {
     let c = AMediaCodec_createEncoderByType(mime.as_ptr());
     if c.is_null() { return None; }
     let f = AMediaFormat_new();
@@ -83,6 +104,7 @@ unsafe fn codec(mime: &CStr, ints: &[(&CStr, i32)]) -> Option<Ptr> {
     for (key, value) in ints { AMediaFormat_setInt32(f, key.as_ptr(), *value); }
     // Video only: keep producing frames while the screen is static.
     AMediaFormat_setInt64(f, c"repeat-previous-frame-after".as_ptr(), 100_000);
+    if let Some(fps) = max_fps { AMediaFormat_setFloat(f, c"max-fps-to-encoder".as_ptr(), fps as f32); }
     let null = std::ptr::null_mut();
     let status = AMediaCodec_configure(c, f, null, null, 1);
     AMediaFormat_delete(f);
@@ -96,18 +118,20 @@ struct Mp4 {
     pending: Vec<(usize, Vec<u8>, BufferInfo)>, // held until every track is known
     started: bool,
     video_frames: u64,
+    last_video: i64,
+    pauses: Pauses,
     eos: [bool; 2],
 }
 
 impl Encoder {
-    unsafe fn new(fd: i32, width: i32, height: i32, bitrate: i32, sound: bool) -> Option<Self> {
+    unsafe fn new(fd: i32, width: i32, height: i32, bitrate: i32, sound: bool, fps: i32) -> Option<Self> {
         let null = std::ptr::null_mut();
         let mut e = Encoder { video: null, audio: null, window: null, muxer: null };
         e.video = codec(c"video/avc", &[
             (c"width", width), (c"height", height), (c"bitrate", bitrate),
-            (c"frame-rate", 30), (c"i-frame-interval", 2),
+            (c"frame-rate", fps), (c"i-frame-interval", 2),
             (c"color-format", 0x7F00_0789), // input comes from a Surface
-        ])?;
+        ], Some(fps))?;
         if AMediaCodec_createInputSurface(e.video, &mut e.window) != 0 || AMediaCodec_start(e.video) != 0 {
             return None;
         }
@@ -115,7 +139,7 @@ impl Encoder {
             e.audio = codec(c"audio/mp4a-latm", &[
                 (c"sample-rate", 48_000), (c"channel-count", 1), (c"bitrate", 128_000),
                 (c"aac-profile", 2), (c"max-input-size", 16_384),
-            ])?;
+            ], None)?;
             if AMediaCodec_start(e.audio) != 0 { return None; }
         }
         e.muxer = AMediaMuxer_new(fd, 0); // 0 = MP4
@@ -137,6 +161,14 @@ impl Encoder {
             let data = AMediaCodec_getOutputBuffer(codec, index as usize, &mut capacity);
             if !data.is_null() && info.size > 0 && info.flags & FLAG_CODEC_CONFIG == 0 {
                 let bytes = std::slice::from_raw_parts(data.add(info.offset as usize), info.size as usize);
+                let mut info = info;
+                if id == 0 {
+                    // Audio arrives with pauses already removed; video is adjusted here.
+                    if let Ok(pauses) = mp4.pauses.lock() {
+                        info.pts_us = without_pauses(info.pts_us, &pauses).max(mp4.last_video + 1);
+                    }
+                    mp4.last_video = info.pts_us;
+                }
                 mp4.pending.push((id, bytes.to_vec(), BufferInfo { offset: 0, ..info }));
                 if id == 0 { mp4.video_frames += 1; }
             }
@@ -182,13 +214,20 @@ impl Encoder {
     }
 
     /// Encodes until stopped. Returns true if the file is valid.
-    unsafe fn run(self, stop: Arc<AtomicBool>, pcm: Receiver<Pcm>) -> bool {
+    unsafe fn run(self, stop: Arc<AtomicBool>, pcm: Receiver<Pcm>, pauses: Pauses) -> bool {
         let sound = !self.audio.is_null();
-        let mut mp4 = Mp4::default();
+        let mut mp4 = Mp4 { pauses: pauses.clone(), ..Mp4::default() };
+        let mut suspended = false;
         let (mut queue, mut sent_end, mut last) = (VecDeque::new(), false, 0);
         let mut deadline = None;
         while !(mp4.eos[0] && (mp4.eos[1] || !sound)) {
+            let paused = pauses.lock().is_ok_and(|p| p.last().is_some_and(|l| l.1 == i64::MAX));
+            if deadline.is_none() && paused != suspended {
+                suspend(self.video, paused);
+                suspended = paused;
+            }
             if deadline.is_none() && stop.load(SeqCst) {
+                if suspended { suspend(self.video, false); }
                 AMediaCodec_signalEndOfInputStream(self.video);
                 deadline = Some(Instant::now() + Duration::from_secs(3));
             }
@@ -204,26 +243,28 @@ impl Encoder {
     }
 }
 
-struct Session { stop: Arc<AtomicBool>, thread: JoinHandle<bool>, pcm: Sender<Pcm> }
+struct Session { stop: Arc<AtomicBool>, thread: JoinHandle<bool>, pcm: Sender<Pcm>, pauses: Pauses }
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// Returns the Surface to mirror the screen into, or null on failure.
 #[no_mangle]
 pub extern "system" fn Java_org_opencapture_recorder_Native_start(
-    env: JNIEnv, _this: JObject, fd: i32, width: i32, height: i32, bitrate: i32, sound: sys::jboolean,
+    env: JNIEnv, _this: JObject, fd: i32, width: i32, height: i32, bitrate: i32, sound: sys::jboolean, fps: i32,
 ) -> sys::jobject {
     let null = std::ptr::null_mut();
     let Ok(mut session) = SESSION.lock() else { return null };
     if session.is_some() { return null; }
     unsafe {
-        let Some(encoder) = Encoder::new(fd, width, height, bitrate, sound != 0) else { return null };
+        let Some(encoder) = Encoder::new(fd, width, height, bitrate, sound != 0, fps) else { return null };
         let surface = ANativeWindow_toSurface(env.get_raw(), encoder.window);
         if surface.is_null() { return null; }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (pcm, receiver) = channel();
-        let thread = std::thread::spawn(move || encoder.run(flag, receiver));
-        *session = Some(Session { stop, thread, pcm });
+        let pauses = Pauses::default();
+        let shared = pauses.clone();
+        let thread = std::thread::spawn(move || encoder.run(flag, receiver, shared));
+        *session = Some(Session { stop, thread, pcm, pauses });
         surface
     }
 }
@@ -242,5 +283,20 @@ pub extern "system" fn Java_org_opencapture_recorder_Native_audio(
     let Ok(bytes) = env.convert_byte_array(&data) else { return };
     if let Ok(session) = SESSION.lock() {
         if let Some(s) = session.as_ref() { let _ = s.pcm.send((bytes, time_us)); }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_opencapture_recorder_Native_pause(
+    _env: JNIEnv, _this: JObject, paused: sys::jboolean, time_us: i64,
+) {
+    let Ok(session) = SESSION.lock() else { return };
+    let Some(s) = session.as_ref() else { return };
+    let Ok(mut pauses) = s.pauses.lock() else { return };
+    let open = pauses.last().is_some_and(|l| l.1 == i64::MAX);
+    if paused != 0 && !open {
+        pauses.push((time_us, i64::MAX));
+    } else if paused == 0 && open {
+        if let Some(last) = pauses.last_mut() { last.1 = time_us; }
     }
 }
