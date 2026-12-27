@@ -10,6 +10,7 @@ import android.media.*
 import android.media.projection.*
 import android.net.Uri
 import android.os.*
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.*
 import android.widget.*
@@ -23,24 +24,45 @@ object Native {
 
 val AUDIO = listOf("No audio", "Microphone only", "Internal audio only", "Microphone + internal")
 val SIZES = listOf("360p" to 360, "480p" to 480, "720p" to 720, "1080p" to 1080, "Native" to 100000)
-val BITRATES = listOf("Low bitrate" to 0.07, "Medium bitrate" to 0.13, "High bitrate" to 0.22)
+val BITRATES = listOf("Low" to 0.07, "Medium" to 0.13, "High" to 0.22)
 
 class MainActivity : Activity() {
     private val projections by lazy { getSystemService(MediaProjectionManager::class.java) }
 
-    private lateinit var audio: Spinner
-    private lateinit var size: Spinner
-    private lateinit var quality: Spinner
+    private val prefs by lazy { getPreferences(MODE_PRIVATE) }
+    private lateinit var folderButton: Button
 
-    private fun spinner(items: List<String>, key: String, initial: Int) = Spinner(this).apply {
-        val prefs = getPreferences(MODE_PRIVATE)
-        adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, items)
-        setSelection(prefs.getInt(key, initial))
-        onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) =
-                prefs.edit().putInt(key, i).apply()
-            override fun onNothingSelected(p: AdapterView<*>?) {}
+    // A labelled button that opens a list. It replaces Spinner, which drew blank on some phones.
+    private fun option(label: String, key: String, items: List<String>, initial: Int) = Button(this).apply {
+        isAllCaps = false
+        fun refresh() { text = "$label: ${items[prefs.getInt(key, initial)]}" }
+        refresh()
+        setOnClickListener {
+            AlertDialog.Builder(this@MainActivity).setTitle(label)
+                .setSingleChoiceItems(items.toTypedArray(), prefs.getInt(key, initial)) { dialog, i ->
+                    prefs.edit().putInt(key, i).apply()
+                    refresh()
+                    dialog.dismiss()
+                }.show()
         }
+    }
+
+    private fun showFolder() {
+        val folder = prefs.getString("folder", null)
+        val name = if (folder == null) "Movies/OpenCapture" else
+            DocumentsContract.getTreeDocumentId(Uri.parse(folder)).substringAfter(':').ifEmpty { "Storage root" }
+        folderButton.text = "Save to: $name"
+    }
+
+    private fun chooseFolder() {
+        AlertDialog.Builder(this).setTitle("Recording path")
+            .setItems(arrayOf("Default (Movies/OpenCapture)", "Choose a folder")) { _, i ->
+                if (i == 0) {
+                    prefs.edit().remove("folder").apply()
+                    showFolder()
+                } else startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true), 3)
+            }.show()
     }
 
     private fun capture() = startActivityForResult(projections.createScreenCaptureIntent(), 1)
@@ -58,7 +80,7 @@ class MainActivity : Activity() {
         val start = Button(this).apply {
             text = "Start recording"
             setOnClickListener {
-                if (audio.selectedItemPosition == 0 ||
+                if (prefs.getInt("audio", 0) == 0 ||
                     checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                 ) capture()
                 else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
@@ -68,27 +90,39 @@ class MainActivity : Activity() {
             text = "Stop recording"
             setOnClickListener { stopService(Intent(context, RecordService::class.java)) }
         }
-        audio = spinner(AUDIO, "audio", 0)
-        size = spinner(SIZES.map { it.first }, "size", 2)
-        quality = spinner(BITRATES.map { it.first }, "quality", 1)
+        folderButton = Button(this).apply {
+            isAllCaps = false
+            setOnClickListener { chooseFolder() }
+        }
+        showFolder()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            addView(audio)
-            addView(size)
-            addView(quality)
+            setPadding(48, 48, 48, 48)
+            addView(option("Audio", "audio", AUDIO, 0))
+            addView(option("Resolution", "size", SIZES.map { it.first }, 2))
+            addView(option("Bitrate", "quality", BITRATES.map { it.first }, 1))
+            addView(folderButton)
             addView(start)
             addView(stop)
         })
     }
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        val tree = data?.data
+        if (request == 3 && result == RESULT_OK && tree != null) {
+            contentResolver.takePersistableUriPermission(tree,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            prefs.edit().putString("folder", tree.toString()).apply()
+            showFolder()
+        }
         if (request == 1 && result == RESULT_OK && data != null) {
             startForegroundService(Intent(this, RecordService::class.java)
                 .putExtra("code", result).putExtra("data", data)
-                .putExtra("audio", audio.selectedItemPosition)
-                .putExtra("size", SIZES[size.selectedItemPosition].second)
-                .putExtra("bpp", BITRATES[quality.selectedItemPosition].second))
+                .putExtra("audio", prefs.getInt("audio", 0))
+                .putExtra("folder", prefs.getString("folder", null))
+                .putExtra("size", SIZES[prefs.getInt("size", 2)].second)
+                .putExtra("bpp", BITRATES[prefs.getInt("quality", 1)].second))
         }
     }
 }
@@ -99,6 +133,7 @@ class RecordService : Service() {
     private var surface: Surface? = null
     private var file: ParcelFileDescriptor? = null
     private var uri: Uri? = null
+    private var customFolder = false
 
     @Volatile private var capturing = false
     private var audioThread: Thread? = null
@@ -164,13 +199,23 @@ class RecordService : Service() {
             val w = (m.widthPixels * scale).toInt() / 8 * 8
             val h = (m.heightPixels * scale).toInt() / 8 * 8
 
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, "rec_${System.currentTimeMillis()}.mp4")
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/OpenCapture")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+            val name = "rec_${System.currentTimeMillis()}.mp4"
+            val folder = intent.getStringExtra("folder")
+            customFolder = folder != null
+            uri = if (folder != null) {
+                val tree = Uri.parse(folder)
+                val parent = DocumentsContract.buildDocumentUriUsingTree(
+                    tree, DocumentsContract.getTreeDocumentId(tree))
+                DocumentsContract.createDocument(contentResolver, parent, "video/mp4", name)!!
+            } else {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/OpenCapture")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
             }
-            uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
             file = contentResolver.openFileDescriptor(uri!!, "rw")!!
             surface = Native.start(file!!.fd, w, h,
                 (w * h * 30 * intent.getDoubleExtra("bpp", 0.13)).toInt(), mode != 0)!!
@@ -209,10 +254,13 @@ class RecordService : Service() {
         file?.close()
         uri?.let {
             if (saved) {
-                contentResolver.update(it,
+                if (!customFolder) contentResolver.update(it,
                     ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-                Toast.makeText(this, "Saved to Movies/OpenCapture", Toast.LENGTH_SHORT).show()
-            } else contentResolver.delete(it, null, null)
+                Toast.makeText(this, "Recording saved", Toast.LENGTH_SHORT).show()
+            } else runCatching {
+                if (customFolder) DocumentsContract.deleteDocument(contentResolver, it)
+                else contentResolver.delete(it, null, null)
+            }
         }
         projection?.stop()
     }

@@ -18,7 +18,7 @@ Then open the folder in Android Studio and press Run. Rebuild the Rust library a
 Audio: none, microphone, internal or both. Resolution: 360p to native, with three bitrates.
 Some apps block internal audio capture.
 
-Videos are saved to Movies/OpenCapture.
+Videos are saved to Movies/OpenCapture, or to a folder you choose.
 
 ## Not yet included
 Pause/resume, rotation during recording.
