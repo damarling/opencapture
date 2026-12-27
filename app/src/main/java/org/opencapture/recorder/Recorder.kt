@@ -196,11 +196,27 @@ class RecordService : Service() {
             val buffers = records.map { ShortArray(960) } // 20 ms
             var start = 0L
             var samples = 0L
+            var framesRead = 0L
+            val stamp = AudioTimestamp()
+            // The AAC encoder adds about 2048 samples of silence before the real audio.
+            val encoderDelayUs = 2048 * 1_000_000L / 48000
             while (capturing) {
                 val counts = records.mapIndexed { i, r -> r.read(buffers[i], 0, 960) }
                 val n = counts.min()
                 if (n <= 0) break
-                if (samples == 0L) start = System.nanoTime() / 1000 - n * 1_000_000L / 48000
+                val first = framesRead // position of this chunk in the recording
+                framesRead += n
+                if (samples == 0L) {
+                    // Ask Android when the sound was captured, not when we got to read it.
+                    // records.last() is internal audio whenever that is enabled.
+                    val ok = records.last().getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) ==
+                        AudioRecord.SUCCESS
+                    if (!ok && framesRead < 24000) continue // not available yet: retry for 0.5 s
+                    val captured = if (ok)
+                        stamp.nanoTime / 1000 + (first - stamp.framePosition) * 1_000_000L / 48000
+                    else System.nanoTime() / 1000 - n * 1_000_000L / 48000
+                    start = captured - encoderDelayUs
+                }
                 val out = java.nio.ByteBuffer.allocate(n * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until n)
                     out.putShort(buffers.sumOf { it[i].toInt() }.coerceIn(-32768, 32767).toShort())
