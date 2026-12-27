@@ -1,0 +1,9 @@
+OpenCapture records your screen to MP4.
+
+* Audio from the microphone, internal audio, both, or none
+* 360p to native resolution, three bitrates
+* Auto, portrait or landscape
+* Choose where recordings are saved
+* Quick Settings tile and a Stop button in the notification
+
+No ads and no internet permission. Some apps block internal audio capture.
