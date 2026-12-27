@@ -12,6 +12,8 @@ import android.net.Uri
 import android.os.*
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
 import android.view.*
 import android.widget.*
 
@@ -25,6 +27,8 @@ object Native {
 val AUDIO = listOf("No audio", "Microphone only", "Internal audio only", "Microphone + internal")
 val SIZES = listOf("360p" to 360, "480p" to 480, "720p" to 720, "1080p" to 1080, "Native" to 100000)
 val BITRATES = listOf("Low" to 0.07, "Medium" to 0.13, "High" to 0.22)
+
+val ORIENTATIONS = listOf("Auto", "Portrait", "Landscape")
 
 class MainActivity : Activity() {
     private val projections by lazy { getSystemService(MediaProjectionManager::class.java) }
@@ -45,6 +49,13 @@ class MainActivity : Activity() {
                     dialog.dismiss()
                 }.show()
         }
+    }
+
+    private fun requestRecording() {
+        if (prefs.getInt("audio", 0) == 0 ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) capture()
+        else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
     }
 
     private fun showFolder() {
@@ -75,16 +86,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        if (Build.VERSION.SDK_INT >= 33)
+        if (Build.VERSION.SDK_INT >= 33 && intent.action != "record")
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         val start = Button(this).apply {
             text = "Start recording"
-            setOnClickListener {
-                if (prefs.getInt("audio", 0) == 0 ||
-                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                ) capture()
-                else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
-            }
+            setOnClickListener { requestRecording() }
         }
         val stop = Button(this).apply {
             text = "Stop recording"
@@ -102,10 +108,13 @@ class MainActivity : Activity() {
             addView(option("Audio", "audio", AUDIO, 0))
             addView(option("Resolution", "size", SIZES.map { it.first }, 2))
             addView(option("Bitrate", "quality", BITRATES.map { it.first }, 1))
+            addView(option("Orientation", "orientation", ORIENTATIONS, 0))
             addView(folderButton)
             addView(start)
             addView(stop)
         })
+        // Opened from the Quick Settings tile: go straight to the capture prompt.
+        if (state == null && intent.action == "record") requestRecording()
     }
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
@@ -119,15 +128,18 @@ class MainActivity : Activity() {
         if (request == 1 && result == RESULT_OK && data != null) {
             startForegroundService(Intent(this, RecordService::class.java)
                 .putExtra("code", result).putExtra("data", data)
+                .putExtra("orientation", prefs.getInt("orientation", 0))
                 .putExtra("audio", prefs.getInt("audio", 0))
                 .putExtra("folder", prefs.getString("folder", null))
                 .putExtra("size", SIZES[prefs.getInt("size", 2)].second)
                 .putExtra("bpp", BITRATES[prefs.getInt("quality", 1)].second))
         }
+        if (request == 1 && intent.action == "record") finish()
     }
 }
 
 class RecordService : Service() {
+    companion object { @Volatile var running = false }
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var surface: Surface? = null
@@ -196,8 +208,12 @@ class RecordService : Service() {
                 .getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(m)
             val short = intent.getIntExtra("size", 720)
             val scale = minOf(1f, short.toFloat() / minOf(m.widthPixels, m.heightPixels))
-            val w = (m.widthPixels * scale).toInt() / 8 * 8
-            val h = (m.heightPixels * scale).toInt() / 8 * 8
+            var w = (m.widthPixels * scale).toInt() / 8 * 8
+            var h = (m.heightPixels * scale).toInt() / 8 * 8
+
+            // Auto keeps the screen's shape at the moment recording starts.
+            val orientation = intent.getIntExtra("orientation", 0)
+            if ((orientation == 1 && w > h) || (orientation == 2 && h > w)) w = h.also { h = w }
 
             val name = "rec_${System.currentTimeMillis()}.mp4"
             val folder = intent.getStringExtra("folder")
@@ -222,6 +238,7 @@ class RecordService : Service() {
             display = p.createVirtualDisplay("OpenCapture", w, h, m.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
             startAudio(mode, p)
+            running = true
         } catch (e: Exception) {
             android.util.Log.e("OpenCapture", "start failed", e)
             Toast.makeText(this, "Could not start recording", Toast.LENGTH_LONG).show()
@@ -245,6 +262,7 @@ class RecordService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         capturing = false
         audioThread?.join()
         records.forEach { it.release() }
@@ -263,5 +281,34 @@ class RecordService : Service() {
             }
         }
         projection?.stop()
+    }
+}
+
+class RecordTile : TileService() {
+    override fun onStartListening() = show(RecordService.running)
+
+    override fun onClick() {
+        if (RecordService.running) {
+            stopService(Intent(this, RecordService::class.java))
+            show(false)
+        } else if (isLocked) unlockAndRun { openRecorder() }
+        else openRecorder()
+    }
+
+    private fun show(active: Boolean) {
+        qsTile?.apply {
+            state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            updateTile()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun openRecorder() {
+        val open = Intent(this, MainActivity::class.java).setAction("record")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        if (Build.VERSION.SDK_INT >= 34)
+            startActivityAndCollapse(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
+        else startActivityAndCollapse(open)
     }
 }
