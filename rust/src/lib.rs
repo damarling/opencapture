@@ -1,4 +1,9 @@
 //! H.264 screen encoder and MP4 writer built on the Android NDK media APIs.
+mod mkv;
+
+use std::fs::File;
+use std::io::BufWriter;
+use std::os::fd::BorrowedFd;
 use jni::{objects::{JByteArray, JObject}, sys, JNIEnv};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -21,6 +26,7 @@ extern "C" {
     fn AMediaFormat_setString(f: Ptr, k: *const c_char, v: *const c_char);
     fn AMediaFormat_setInt32(f: Ptr, k: *const c_char, v: i32);
     fn AMediaFormat_setInt64(f: Ptr, k: *const c_char, v: i64);
+    fn AMediaFormat_getBuffer(f: Ptr, k: *const c_char, data: *mut *const u8, size: *mut usize) -> bool;
     fn AMediaFormat_setFloat(f: Ptr, k: *const c_char, v: f32);
     fn AMediaCodec_setParameters(c: Ptr, f: Ptr) -> i32;
     fn AMediaCodec_createEncoderByType(mime: *const c_char) -> Ptr;
@@ -77,7 +83,7 @@ unsafe fn suspend(codec: Ptr, on: bool) {
 }
 
 /// Owns the native handles; Drop frees them on every exit path.
-struct Encoder { video: Ptr, audio: Ptr, window: Ptr, muxer: Ptr }
+struct Encoder { video: Ptr, audio: Ptr, window: Ptr, muxer: Ptr, mkv_file: Option<File>, size: (u64, u64) }
 // SAFETY: after setup, the handles are used by one thread only.
 unsafe impl Send for Encoder {}
 
@@ -112,8 +118,22 @@ unsafe fn codec(mime: &CStr, ints: &[(&CStr, i32)], max_fps: Option<i32>) -> Opt
     Some(c)
 }
 
+/// Reads the codec setup bytes (SPS/PPS or AAC config) from an output format.
+unsafe fn setup_bytes(f: Ptr) -> Vec<u8> {
+    let mut out = Vec::new();
+    for key in [c"csd-0", c"csd-1"] {
+        let (mut data, mut size) = (std::ptr::null(), 0);
+        if AMediaFormat_getBuffer(f, key.as_ptr(), &mut data, &mut size) && !data.is_null() {
+            out.extend_from_slice(std::slice::from_raw_parts(data, size));
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct Mp4 {
+    config: [Vec<u8>; 2],
+    mkv: Option<mkv::Mkv<BufWriter<File>>>,
     tracks: [Option<usize>; 2],
     pending: Vec<(usize, Vec<u8>, BufferInfo)>, // held until every track is known
     started: bool,
@@ -124,9 +144,9 @@ struct Mp4 {
 }
 
 impl Encoder {
-    unsafe fn new(fd: i32, width: i32, height: i32, bitrate: i32, sound: bool, fps: i32) -> Option<Self> {
+    unsafe fn new(fd: i32, width: i32, height: i32, bitrate: i32, sound: bool, fps: i32, use_mkv: bool) -> Option<Self> {
         let null = std::ptr::null_mut();
-        let mut e = Encoder { video: null, audio: null, window: null, muxer: null };
+        let mut e = Encoder { video: null, audio: null, window: null, muxer: null, mkv_file: None, size: (width as u64, height as u64) };
         e.video = codec(c"video/avc", &[
             (c"width", width), (c"height", height), (c"bitrate", bitrate),
             (c"frame-rate", fps), (c"i-frame-interval", 2),
@@ -142,8 +162,14 @@ impl Encoder {
             ], None)?;
             if AMediaCodec_start(e.audio) != 0 { return None; }
         }
-        e.muxer = AMediaMuxer_new(fd, 0); // 0 = MP4
-        (!e.muxer.is_null()).then_some(e)
+        if use_mkv {
+            // Duplicate the descriptor: Kotlin still owns and closes the original.
+            e.mkv_file = Some(File::from(BorrowedFd::borrow_raw(fd).try_clone_to_owned().ok()?));
+        } else {
+            e.muxer = AMediaMuxer_new(fd, 0); // 0 = MP4
+            if e.muxer.is_null() { return None; }
+        }
+        Some(e)
     }
 
     /// Takes one output buffer from a codec (0 = video, 1 = audio). False means a fatal error.
@@ -152,7 +178,12 @@ impl Encoder {
         let index = AMediaCodec_dequeueOutputBuffer(codec, &mut info, timeout);
         if index == FORMAT_CHANGED && mp4.tracks[id].is_none() {
             let f = AMediaCodec_getOutputFormat(codec);
-            let t = AMediaMuxer_addTrack(self.muxer, f);
+            let t = if self.muxer.is_null() {
+                mp4.config[id] = setup_bytes(f);
+                id as isize
+            } else {
+                AMediaMuxer_addTrack(self.muxer, f)
+            };
             AMediaFormat_delete(f);
             if t < 0 { return false; }
             mp4.tracks[id] = Some(t as usize);
@@ -175,14 +206,26 @@ impl Encoder {
             AMediaCodec_releaseOutputBuffer(codec, index as usize, false);
             mp4.eos[id] |= info.flags & FLAG_EOS != 0;
         }
-        if !mp4.started && mp4.tracks[0].is_some() && (self.audio.is_null() || mp4.tracks[1].is_some()) {
-            if AMediaMuxer_start(self.muxer) != 0 { return false; }
+        if !mp4.started && mp4.video_frames > 0 && mp4.tracks[0].is_some() && (self.audio.is_null() || mp4.tracks[1].is_some()) {
+            if let Some(file) = &self.mkv_file {
+                let Ok(file) = file.try_clone() else { return false };
+                let base = mp4.pending.iter().map(|p| p.2.pts_us).min().unwrap_or(0);
+                let audio = (!self.audio.is_null()).then_some(mp4.config[1].as_slice());
+                mp4.mkv = mkv::Mkv::new(BufWriter::new(file), self.size.0, self.size.1, &mp4.config[0], audio, base);
+                if mp4.mkv.is_none() { return false; }
+            } else if AMediaMuxer_start(self.muxer) != 0 {
+                return false;
+            }
             mp4.started = true;
         }
         if mp4.started {
             for (id, data, info) in mp4.pending.drain(..) {
                 let Some(t) = mp4.tracks[id] else { return false };
-                if AMediaMuxer_writeSampleData(self.muxer, t, data.as_ptr(), &info) != 0 { return false; }
+                let ok = match mp4.mkv.as_mut() {
+                    Some(m) => m.write(id, &data, info.pts_us).is_ok(),
+                    None => AMediaMuxer_writeSampleData(self.muxer, t, data.as_ptr(), &info) == 0,
+                };
+                if !ok { return false; }
             }
         }
         true
@@ -239,7 +282,10 @@ impl Encoder {
                 if !self.drain(1, self.audio, 0, &mut mp4) { return false; }
             }
         }
-        mp4.started && mp4.video_frames > 0 && AMediaMuxer_stop(self.muxer) == 0
+        mp4.started && match mp4.mkv.take() {
+            Some(m) => m.finish().is_ok(),
+            None => AMediaMuxer_stop(self.muxer) == 0,
+        }
     }
 }
 
@@ -249,13 +295,13 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// Returns the Surface to mirror the screen into, or null on failure.
 #[no_mangle]
 pub extern "system" fn Java_org_opencapture_recorder_Native_start(
-    env: JNIEnv, _this: JObject, fd: i32, width: i32, height: i32, bitrate: i32, sound: sys::jboolean, fps: i32,
+    env: JNIEnv, _this: JObject, fd: i32, width: i32, height: i32, bitrate: i32, sound: sys::jboolean, fps: i32, use_mkv: sys::jboolean,
 ) -> sys::jobject {
     let null = std::ptr::null_mut();
     let Ok(mut session) = SESSION.lock() else { return null };
     if session.is_some() { return null; }
     unsafe {
-        let Some(encoder) = Encoder::new(fd, width, height, bitrate, sound != 0, fps) else { return null };
+        let Some(encoder) = Encoder::new(fd, width, height, bitrate, sound != 0, fps, use_mkv != 0) else { return null };
         let surface = ANativeWindow_toSurface(env.get_raw(), encoder.window);
         if surface.is_null() { return null; }
         let stop = Arc::new(AtomicBool::new(false));

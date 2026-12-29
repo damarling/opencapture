@@ -19,7 +19,7 @@ import android.widget.*
 
 object Native {
     init { System.loadLibrary("recorder") }
-    external fun start(fd: Int, width: Int, height: Int, bitrate: Int, sound: Boolean, fps: Int): Surface?
+    external fun start(fd: Int, width: Int, height: Int, bitrate: Int, sound: Boolean, fps: Int, mkv: Boolean): Surface?
     external fun pause(paused: Boolean, timeUs: Long)
     external fun audio(data: ByteArray, timeUs: Long)
     external fun stop(): Boolean
@@ -112,6 +112,7 @@ class MainActivity : Activity() {
             addView(option("Resolution", "size", SIZES.map { it.first }, 2))
             addView(option("Bitrate", "quality", BITRATES.map { it.first }, 1))
             addView(option("Frame rate", "fps", FRAME_RATES.map { "$it fps" }, 2))
+            addView(option("Format", "format", listOf("MP4", "MKV"), 0))
             addView(option("Orientation", "orientation", ORIENTATIONS, 0))
             addView(folderButton)
             addView(start)
@@ -139,6 +140,7 @@ class MainActivity : Activity() {
         if (request == 1 && result == RESULT_OK && data != null) {
             startForegroundService(Intent(this, RecordService::class.java)
                 .putExtra("code", result).putExtra("data", data)
+                .putExtra("mkv", prefs.getInt("format", 0) == 1)
                 .putExtra("fps", FRAME_RATES[prefs.getInt("fps", 2)])
                 .putExtra("orientation", prefs.getInt("orientation", 0))
                 .putExtra("audio", prefs.getInt("audio", 0))
@@ -264,18 +266,20 @@ class RecordService : Service() {
             if ((orientation == 1 && w > h) || (orientation == 2 && h > w)) w = h.also { h = w }
 
             val fps = intent.getIntExtra("fps", 30)
-            val name = "rec_${System.currentTimeMillis()}.mp4"
+            val mkv = intent.getBooleanExtra("mkv", false)
+            val mime = if (mkv) "video/x-matroska" else "video/mp4"
+            val name = "rec_${System.currentTimeMillis()}.${if (mkv) "mkv" else "mp4"}"
             val folder = intent.getStringExtra("folder")
             customFolder = folder != null
             uri = if (folder != null) {
                 val tree = Uri.parse(folder)
                 val parent = DocumentsContract.buildDocumentUriUsingTree(
                     tree, DocumentsContract.getTreeDocumentId(tree))
-                DocumentsContract.createDocument(contentResolver, parent, "video/mp4", name)!!
+                DocumentsContract.createDocument(contentResolver, parent, mime, name)!!
             } else {
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, name)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.MIME_TYPE, mime)
                     put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/OpenCapture")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
@@ -283,7 +287,7 @@ class RecordService : Service() {
             }
             file = contentResolver.openFileDescriptor(uri!!, "rw")!!
             surface = Native.start(file!!.fd, w, h,
-                (w * h * fps * intent.getDoubleExtra("bpp", 0.13)).toInt(), mode != 0, fps)!!
+                (w * h * fps * intent.getDoubleExtra("bpp", 0.13)).toInt(), mode != 0, fps, mkv)!!
             display = p.createVirtualDisplay("OpenCapture", w, h, m.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
             startAudio(mode, p)

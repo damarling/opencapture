@@ -1,4 +1,4 @@
-OpenCapture records your screen to MP4.
+OpenCapture records your screen to MP4 or MKV.
 
 * Audio from the microphone, internal audio, both, or none
 * 360p to native resolution, three bitrates
