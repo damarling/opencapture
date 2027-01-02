@@ -1,18 +1,20 @@
-//! Captures mic and/or system audio and streams the mix to FFmpeg as 48 kHz stereo floats.
+//! Captures mic and/or system audio and streams the mix to the encoder as 48 kHz stereo 16-bit.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
-use std::io::Write;
-use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type Queue = Arc<Mutex<VecDeque<[f32; 2]>>>;
 
-pub struct Audio { _streams: Vec<cpal::Stream>, running: Arc<AtomicBool>, pub port: u16 }
+/// Stops and joins the mixer thread when dropped.
+pub struct Audio { _streams: Vec<cpal::Stream>, running: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
 
 impl Drop for Audio {
-    fn drop(&mut self) { self.running.store(false, SeqCst); }
+    fn drop(&mut self) {
+        self.running.store(false, SeqCst);
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
 }
 
 fn open(internal: bool) -> Result<(cpal::Stream, Queue), String> {
@@ -46,7 +48,7 @@ fn open(internal: bool) -> Result<(cpal::Stream, Queue), String> {
     Ok((stream, queue))
 }
 
-pub fn start(mic: bool, internal: bool) -> Result<Audio, String> {
+pub fn start(mic: bool, internal: bool, mut sink: impl FnMut(&[u8]) + Send + 'static) -> Result<Audio, String> {
     let (mut streams, mut queues) = (Vec::new(), Vec::new());
     for (wanted, is_internal) in [(mic, false), (internal, true)] {
         if wanted {
@@ -55,20 +57,9 @@ pub fn start(mic: bool, internal: bool) -> Result<Audio, String> {
             queues.push(q);
         }
     }
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let running = Arc::new(AtomicBool::new(true));
     let flag = running.clone();
-    std::thread::spawn(move || {
-        let mut socket = loop {
-            if !flag.load(SeqCst) { return; }
-            match listener.accept() {
-                Ok((s, _)) => break s,
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        };
-        if socket.set_nonblocking(false).is_err() { return; }
+    let thread = std::thread::spawn(move || {
         for q in &queues { if let Ok(mut q) = q.lock() { q.clear(); } }
         let (started, mut sent) = (Instant::now(), 0u64);
         while flag.load(SeqCst) {
@@ -84,10 +75,11 @@ pub fn start(mic: bool, internal: bool) -> Result<Audio, String> {
                     out[1] += s[1];
                 }
             }
-            let bytes: Vec<u8> = mix.iter().flatten().flat_map(|v| v.clamp(-1.0, 1.0).to_le_bytes()).collect();
-            if socket.write_all(&bytes).is_err() { return; }
             sent = due;
+            let bytes: Vec<u8> = mix.iter().flatten()
+                .flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+            sink(&bytes); // the recorder drops this while paused
         }
     });
-    Ok(Audio { _streams: streams, running, port })
+    Ok(Audio { _streams: streams, running, thread: Some(thread) })
 }

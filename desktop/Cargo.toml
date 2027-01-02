@@ -1,6 +1,6 @@
 [package]
 name = "opencapture"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -9,3 +9,5 @@ eframe = "0.29"
 cpal = "0.15"
 rfd = "0.15"
 dirs = "5"
+mp4 = "0.14"
+windows-capture = "2.1"
